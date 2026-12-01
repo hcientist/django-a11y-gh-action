@@ -1,0 +1,259 @@
+name: Django accessibility scan
+description: >
+  Start a Django site, check every page with axe-core, check that every route
+  was scanned or excluded, and keep one GitHub issue listing the violations.
+branding:
+  icon: eye
+  color: purple
+
+inputs:
+  python:
+    description: >
+      How to run Python with the project installed: "python",
+      ".venv/bin/python", "poetry run python". Avoid "uv run python" for the
+      server (see README).
+    default: python
+  working-directory:
+    description: The directory that holds manage.py.
+    default: .
+  setup:
+    description: >
+      Shell commands to run after migrate and before the server starts, such
+      as loading fixtures, seeding data or collectstatic.
+    default: ""
+  server:
+    description: >
+      Shell command that starts the site at base-url and keeps running.
+      Defaults to runserver with --insecure, which serves static files even
+      with DEBUG=False.
+    default: ""
+  base-url:
+    description: Where the server listens.
+    default: http://127.0.0.1:8000
+  config:
+    description: The scan's JSON config, relative to working-directory. Optional.
+    default: .github/a11y.json
+  app-info:
+    description: >
+      Shell command that prints JSON about the app's data (such as the ID of
+      a seeded object). Setup and flow modules receive it as `app`. Optional.
+    default: ""
+  create-user:
+    description: >
+      Create a superuser with createsuperuser --noinput for the signed-in
+      crawl. Set to "false", and set A11Y_USER and A11Y_PASSWORD in the job's
+      env, if your user model needs other fields.
+    default: "true"
+  file-issue:
+    description: >
+      On pushes to the default branch, open or update an issue when there are
+      violations, and close it when a complete scan finds none.
+    default: "true"
+  issue-label:
+    description: Label that marks the scan's issue. Only one open issue with it is kept.
+    default: accessibility
+  issue-title:
+    description: Title of the scan's issue.
+    default: Accessibility violations found by automated scan
+  fail-on-incomplete:
+    description: Fail the job when the scan is incomplete (a route not scanned, a flow broke, sign-in failed).
+    default: "true"
+  fail-on-violations:
+    description: Fail the job when there are violations.
+    default: "false"
+  github-token:
+    description: Token used to file the issue. Needs issues write permission.
+    default: ${{ github.token }}
+
+outputs:
+  violations:
+    description: Number of failing elements.
+    value: ${{ steps.scan.outputs.violations }}
+  complete:
+    description: '"true" if the scan covered everything it should have.'
+    value: ${{ steps.scan.outputs.complete }}
+  report:
+    description: Path to the Markdown report.
+    value: ${{ steps.scan.outputs.report }}
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare the database
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        PYTHON: ${{ inputs.python }}
+        CREATE_USER: ${{ inputs.create-user }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/a11y"
+        $PYTHON manage.py migrate --noinput
+        if [ "$CREATE_USER" = "true" ]; then
+          password="a11y-$(openssl rand -hex 16)"
+          echo "::add-mask::$password"
+          DJANGO_SUPERUSER_USERNAME=a11ybot \
+          DJANGO_SUPERUSER_EMAIL=a11ybot@example.com \
+          DJANGO_SUPERUSER_PASSWORD="$password" \
+            $PYTHON manage.py createsuperuser --noinput
+          { echo "A11Y_USER=a11ybot"; echo "A11Y_PASSWORD=$password"; } >> "$GITHUB_ENV"
+        fi
+
+    - name: Run setup commands
+      if: inputs.setup != ''
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: ${{ inputs.setup }}
+
+    - name: List routes and app info
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        PYTHON: ${{ inputs.python }}
+        APP_INFO: ${{ inputs.app-info }}
+        A11Y_ROUTES_OUT: ${{ runner.temp }}/a11y/routes.json
+      run: |
+        $PYTHON manage.py shell -c "$(cat "$GITHUB_ACTION_PATH/routes.py")"
+        echo "Found $(jq length "$A11Y_ROUTES_OUT") routes."
+        if [ -n "$APP_INFO" ]; then
+          bash -c "$APP_INFO" > "$RUNNER_TEMP/a11y/app-info.json"
+          jq . "$RUNNER_TEMP/a11y/app-info.json"
+        fi
+
+    - name: Start the server
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        PYTHON: ${{ inputs.python }}
+        SERVER: ${{ inputs.server }}
+        BASE_URL: ${{ inputs.base-url }}
+      run: |
+        if [ -z "$SERVER" ]; then
+          SERVER="$PYTHON manage.py runserver ${BASE_URL#*://} --insecure --noreload"
+        fi
+        nohup bash -c "exec $SERVER" > "$RUNNER_TEMP/a11y/server.log" 2>&1 &
+        echo $! > "$RUNNER_TEMP/a11y-server.pid"
+        for _ in $(seq 60); do
+          curl -s -o /dev/null "$BASE_URL/" && exit 0
+          sleep 1
+        done
+        echo "::error title=Accessibility scan::The server did not answer at $BASE_URL"
+        cat "$RUNNER_TEMP/a11y/server.log"
+        exit 1
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+
+    - name: Install the scanner
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        npm ci --no-audit --no-fund
+        npx playwright install --with-deps chromium
+
+    - name: Scan
+      id: scan
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        BASE_URL: ${{ inputs.base-url }}
+        A11Y_CONFIG: ${{ inputs.config }}
+        A11Y_OUT: ${{ runner.temp }}/a11y
+        A11Y_ROUTES: ${{ runner.temp }}/a11y/routes.json
+      run: |
+        if [ -f "$A11Y_OUT/app-info.json" ]; then export A11Y_APP_INFO="$A11Y_OUT/app-info.json"; fi
+        status=0
+        node "$GITHUB_ACTION_PATH/scan.mjs" || status=$?
+        if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then exit "$status"; fi
+        echo "violations=$(jq .total "$A11Y_OUT/a11y-results.json")" >> "$GITHUB_OUTPUT"
+        echo "complete=$(jq .complete "$A11Y_OUT/a11y-results.json")" >> "$GITHUB_OUTPUT"
+        echo "report=$A11Y_OUT/a11y-report.md" >> "$GITHUB_OUTPUT"
+        cat "$A11Y_OUT/a11y-report.md" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Stop the server
+      if: always()
+      shell: bash
+      run: |
+        pidfile="$RUNNER_TEMP/a11y-server.pid"
+        if [ -f "$pidfile" ]; then kill "$(cat "$pidfile")" 2>/dev/null || true; fi
+
+    - name: Upload the report
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: a11y-report
+        path: ${{ runner.temp }}/a11y/
+        if-no-files-found: ignore
+
+    # Files the violations it found even when the scan was incomplete, but
+    # never closes the issue after an incomplete scan.
+    - name: File or update the issue
+      if: >-
+        inputs.file-issue == 'true' && steps.scan.outputs.report != '' &&
+        github.event_name != 'pull_request' &&
+        github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        LABEL: ${{ inputs.issue-label }}
+        TITLE: ${{ inputs.issue-title }}
+        TOTAL: ${{ steps.scan.outputs.violations }}
+        COMPLETE: ${{ steps.scan.outputs.complete }}
+        REPORT: ${{ steps.scan.outputs.report }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        repo=(--repo "$GITHUB_REPOSITORY")
+        existing=$(gh issue list "${repo[@]}" --state open --label "$LABEL" \
+          --json number --jq '.[0].number // empty')
+
+        if [ "$TOTAL" -eq 0 ]; then
+          if [ "$COMPLETE" != true ]; then
+            echo "The scan was incomplete, so leaving any open issue as it is."
+          elif [ -n "$existing" ]; then
+            gh issue close "$existing" "${repo[@]}" --comment "The scan in $RUN_URL found no violations. Closing."
+          fi
+          exit 0
+        fi
+
+        body="$RUNNER_TEMP/a11y-issue-body.md"
+        {
+          echo "_Updated by the [accessibility scan]($RUN_URL) for ${GITHUB_SHA::7}. The full report and JSON results are attached to the run._"
+          echo
+          cat "$REPORT"
+        } > "$body"
+        # GitHub caps issue bodies at 65,536 characters.
+        if [ "$(wc -c < "$body")" -gt 65000 ]; then
+          head -c 64000 "$body" > "$body.tmp"
+          printf '\n\n…truncated. Download the full report from %s\n' "$RUN_URL" >> "$body.tmp"
+          mv "$body.tmp" "$body"
+        fi
+
+        gh label create "$LABEL" "${repo[@]}" --color 5319e7 \
+          --description "Found by the accessibility scan" 2>/dev/null || true
+        if [ -n "$existing" ]; then
+          gh issue edit "$existing" "${repo[@]}" --title "$TITLE" --body-file "$body"
+          note=""
+          [ "$COMPLETE" = true ] || note=" The scan was incomplete, so there may be more; see Scan problems in the issue body."
+          gh issue comment "$existing" "${repo[@]}" --body "Still $TOTAL failing elements as of $RUN_URL.$note"
+        else
+          gh issue create "${repo[@]}" --title "$TITLE" --label "$LABEL" --body-file "$body"
+        fi
+
+    - name: Check the result
+      shell: bash
+      env:
+        TOTAL: ${{ steps.scan.outputs.violations }}
+        COMPLETE: ${{ steps.scan.outputs.complete }}
+        FAIL_ON_INCOMPLETE: ${{ inputs.fail-on-incomplete }}
+        FAIL_ON_VIOLATIONS: ${{ inputs.fail-on-violations }}
+      run: |
+        status=0
+        if [ "$COMPLETE" != true ] && [ "$FAIL_ON_INCOMPLETE" = true ]; then
+          echo "::error title=Accessibility scan::The scan is incomplete. See Scan problems in the job summary."
+          status=1
+        fi
+        if [ "$TOTAL" != 0 ] && [ "$FAIL_ON_VIOLATIONS" = true ]; then
+          echo "::error title=Accessibility scan::$TOTAL failing elements. See the job summary."
+          status=1
+        fi
+        exit "$status"

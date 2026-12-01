@@ -1,0 +1,20 @@
+# Keeps the scanner and the action's own actions up to date. New axe-core
+# releases can add rules, so an update may surface new violations in projects
+# that use this action: that's expected, not a regression.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      scanner:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

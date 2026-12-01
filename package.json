@@ -1,0 +1,13 @@
+{
+  "name": "django-a11y-gh-action",
+  "private": true,
+  "description": "Accessibility scan of every page of a Django site with axe-core and Playwright.",
+  "type": "module",
+  "scripts": {
+    "scan": "node scan.mjs"
+  },
+  "dependencies": {
+    "@axe-core/playwright": "4.14.0",
+    "playwright": "1.65.1"
+  }
+}
